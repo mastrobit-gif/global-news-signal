@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import os
+import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -9,7 +10,8 @@ from typing import Any
 import httpx
 import psycopg
 from psycopg.types.json import Jsonb
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Header
+from pydantic import BaseModel, Field
 
 APP_NAME = os.getenv("APP_NAME", "Global News signal")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
@@ -17,6 +19,7 @@ FC_API_KEY = os.getenv("FC_API_KEY", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 CRYPTO_EVENTS_URL = os.getenv("CRYPTO_EVENTS_URL", "")
+SIGNAL_API_KEY = os.getenv("SIGNAL_API_KEY", "")
 
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL_SECONDS", "14400"))
 CHECK_INTERVAL = int(os.getenv("ALERT_CHECK_INTERVAL_SECONDS", "15"))
@@ -127,7 +130,6 @@ async def fetch_finance_calendar() -> list[dict[str, Any]]:
         event_date = row.get("date")
         event_time = row.get("time_local")
 
-        # Do not invent a release time for all-day or untimed events.
         if not event_date or not event_time or row.get("all_day"):
             continue
 
@@ -220,8 +222,7 @@ def save_events(events: list[dict[str, Any]]) -> int:
 
 async def telegram_send(message: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("[Telegram] Bot token or chat ID is not configured", flush=True)
-        return
+        raise RuntimeError("Telegram credentials are not configured")
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
 
@@ -235,7 +236,7 @@ async def telegram_send(message: str):
 
         result = response.json()
         if not result.get("ok"):
-            raise RuntimeError(f"Telegram sendMessage failed: {result}")
+            raise RuntimeError("Telegram sendMessage failed")
 
 
 def pending_alerts():
@@ -296,7 +297,10 @@ async def check_alerts():
                     f"Impact: {impact} | Category: {category}\n"
                     f"Release: {release_time}\n"
                     f"Source: {source}\n\n"
-                    "Calendar notification only — not a buy/sell recommendation."
+                    "📊 TRADE DIRECTION: WAIT / NO TRADE\n"
+                    "Reason: an event's impact rating alone does not reveal price direction. "
+                    "Wait for the actual result and confirmed market reaction.\n"
+                    "This is a calendar reminder, not a trade recommendation."
                 )
 
                 try:
@@ -313,11 +317,115 @@ async def check_alerts():
 
 async def poll_once():
     all_events = []
-
     all_events.extend(await fetch_finance_calendar())
     all_events.extend(await fetch_crypto())
-
     return save_events(all_events)
+
+
+class MarketSignal(BaseModel):
+    symbol: str = Field(min_length=2, max_length=30)
+    market: str = Field(default="Unknown", max_length=30)
+    price: float = Field(gt=0)
+    fast_ema: float = Field(gt=0)
+    slow_ema: float = Field(gt=0)
+    rsi: float = Field(ge=0, le=100)
+    timeframe: str = Field(default="Unknown", max_length=20)
+    data_source: str = Field(default="External market feed", max_length=80)
+
+
+def upcoming_high_impact_event():
+    now = datetime.now(timezone.utc)
+    with db() as conn:
+        row = conn.execute("""
+            SELECT title, country, starts_at
+            FROM events
+            WHERE lower(impact) = 'high'
+              AND starts_at >= %s
+              AND starts_at <= %s
+            ORDER BY starts_at ASC
+            LIMIT 1
+        """, (now, now + timedelta(minutes=30))).fetchone()
+    return row
+
+
+@app.post("/admin/market-signal")
+async def send_market_signal(
+    data: MarketSignal,
+    x_signal_key: str | None = Header(default=None),
+):
+    if not SIGNAL_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="SIGNAL_API_KEY is not configured in Railway",
+        )
+
+    if not x_signal_key or not secrets.compare_digest(x_signal_key, SIGNAL_API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid signal API key")
+
+    event = upcoming_high_impact_event()
+
+    if event:
+        event_title, event_country, event_time = event
+        direction = "WAIT / NO TRADE"
+        reason = (
+            f"High-impact event approaching: {event_title} "
+            f"({event_country or 'Global'}) at "
+            f"{event_time.strftime('%Y-%m-%d %H:%M UTC')}. "
+            "Wait for the release and market reaction."
+        )
+        emoji = "🟡"
+
+    elif data.fast_ema > data.slow_ema and data.rsi >= 55:
+        direction = "BUY SETUP"
+        reason = (
+            "Fast EMA is above slow EMA and RSI confirms bullish momentum. "
+            "Wait for your own entry confirmation and risk check."
+        )
+        emoji = "🟢"
+
+    elif data.fast_ema < data.slow_ema and data.rsi <= 45:
+        direction = "SELL SETUP"
+        reason = (
+            "Fast EMA is below slow EMA and RSI confirms bearish momentum. "
+            "Wait for your own entry confirmation and risk check."
+        )
+        emoji = "🔴"
+
+    else:
+        direction = "WAIT / NO TRADE"
+        reason = (
+            "Trend and momentum do not agree strongly enough "
+            "to produce a directional setup."
+        )
+        emoji = "🟡"
+
+    message = (
+        f"🌍 {APP_NAME}\n"
+        f"{emoji} {direction}\n\n"
+        f"Market: {data.market}\n"
+        f"Symbol: {data.symbol.upper()}\n"
+        f"Price: {data.price}\n"
+        f"Timeframe: {data.timeframe}\n"
+        f"RSI: {data.rsi}\n"
+        f"Fast EMA: {data.fast_ema}\n"
+        f"Slow EMA: {data.slow_ema}\n\n"
+        f"Reason: {reason}\n"
+        f"Data source: {data.data_source}\n\n"
+        "⚠️ Rule-based market setup, not a guaranteed prediction. "
+        "Use stop-loss and manage risk."
+    )
+
+    try:
+        await telegram_send(message)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    return {
+        "sent": True,
+        "symbol": data.symbol.upper(),
+        "signal": direction,
+        "reason": reason,
+    }
 
 
 async def worker():
@@ -361,7 +469,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=APP_NAME,
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -414,4 +522,3 @@ async def admin_poll():
         return {"saved_or_updated": count}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc))
-
