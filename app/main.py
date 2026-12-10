@@ -15,49 +15,49 @@ from pydantic import BaseModel, Field
 
 
 # ============================================================
-# CONFIGURATION
+# GLOBAL NEWS SIGNAL - CONFIGURATION
 # ============================================================
 
 APP_NAME = os.getenv("APP_NAME", "Global News signal")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
-
-FC_API_KEY = os.getenv("FC_API_KEY", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-CRYPTO_EVENTS_URL = os.getenv("CRYPTO_EVENTS_URL", "")
 SIGNAL_API_KEY = os.getenv("SIGNAL_API_KEY", "")
+CRYPTO_EVENTS_URL = os.getenv("CRYPTO_EVENTS_URL", "")
 
-POLL_INTERVAL = int(os.getenv("POLL_INTERVAL_SECONDS", "14400"))
-CHECK_INTERVAL = int(os.getenv("ALERT_CHECK_INTERVAL_SECONDS", "15"))
+BIQUOTE_URL = "https://biquote.io/api"
 
-MARKET_POLL_INTERVAL = int(
-    os.getenv("MARKET_POLL_INTERVAL_SECONDS", "300")
+# All seven documented timeframes
+TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
+
+CALENDAR_POLL_SECONDS = int(
+    os.getenv("CALENDAR_POLL_SECONDS", "900")
+)
+ALERT_CHECK_SECONDS = int(
+    os.getenv("ALERT_CHECK_SECONDS", "10")
+)
+MARKET_POLL_SECONDS = int(
+    os.getenv("MARKET_POLL_SECONDS", "300")
+)
+CATALOGUE_REFRESH_SECONDS = int(
+    os.getenv("CATALOGUE_REFRESH_SECONDS", "3600")
 )
 
-MARKET_TIMEFRAME = os.getenv("MARKET_TIMEFRAME", "15m")
-
-MARKET_SYMBOLS = [
-    item.strip().upper()
-    for item in os.getenv(
-        "MARKET_SYMBOLS",
-        "XAUUSD,EURUSD,GBPUSD,USDJPY,BTCUSD,ETHUSD"
-    ).split(",")
-    if item.strip()
-]
-
-OFFSETS = [
-    int(item.strip())
-    for item in os.getenv(
-        "ALERT_OFFSETS_MINUTES", "30,15,5,1"
-    ).split(",")
-    if item.strip()
-]
-
+ALERT_MINUTES_BEFORE = 5
 SCHEDULER_ENABLED = (
     os.getenv("SCHEDULER_ENABLED", "true").lower() == "true"
 )
 
-BIQUOTE_URL = "https://biquote.io/api"
+# Limit concurrent requests to avoid overloading the data feed.
+MAX_CONCURRENT_REQUESTS = int(
+    os.getenv("MAX_CONCURRENT_REQUESTS", "20")
+)
+
+# Set to false if you only want Forex, Crypto, Metals, Commodities
+# and Indices rather than every instrument in the provider catalogue.
+INCLUDE_STOCKS = (
+    os.getenv("INCLUDE_STOCKS", "true").lower() == "true"
+)
 
 
 # ============================================================
@@ -72,7 +72,6 @@ def db():
 
 def init_db():
     with db() as conn:
-
         conn.execute("""
             CREATE TABLE IF NOT EXISTS events (
                 event_id TEXT PRIMARY KEY,
@@ -98,10 +97,22 @@ def init_db():
             )
         """)
 
+        # New table: each instrument has a separate state per timeframe.
+        # The previous table is left untouched.
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS market_signal_state (
-                symbol TEXT PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS market_signal_state_v2 (
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
                 signal TEXT NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (symbol, timeframe)
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS app_state (
+                state_key TEXT PRIMARY KEY,
+                state_value TEXT NOT NULL,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             )
         """)
@@ -114,221 +125,199 @@ def init_db():
 # ============================================================
 
 def parse_utc(value: str) -> datetime:
-    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-
+    dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-
     return dt.astimezone(timezone.utc)
 
 
-def classify(title: str) -> str:
-    title_lower = title.lower()
+def stable_id(source: str, external_id: str, title: str,
+              starts_at: datetime, country: str) -> str:
+    value = (
+        f"{source}|{external_id}|{title}|"
+        f"{starts_at.isoformat()}|{country}"
+    ).encode()
+    return hashlib.sha256(value).hexdigest()[:32]
 
-    if any(k in title_lower for k in (
+
+def classify(title: str) -> str:
+    t = title.lower()
+
+    if any(x in t for x in (
         "cpi", "inflation", "pce", "ppi", "consumer price"
     )):
         return "Inflation"
 
-    if any(k in title_lower for k in (
+    if any(x in t for x in (
         "payroll", "employment", "unemployment",
         "jobless", "claims", "wage"
     )):
         return "Employment"
 
-    if any(k in title_lower for k in (
-        "fomc", "interest rate", "rate decision",
-        "central bank", "monetary policy", "ecb", "boe", "boj"
+    if any(x in t for x in (
+        "interest rate", "rate decision", "central bank",
+        "monetary policy", "fomc", "ecb", "boe", "boj"
     )):
         return "Central bank"
 
-    if any(k in title_lower for k in ("gdp", "gross domestic")):
+    if "gdp" in t or "gross domestic" in t:
         return "GDP"
 
-    if any(k in title_lower for k in (
+    if any(x in t for x in (
         "pmi", "ism", "manufacturing", "services"
     )):
         return "Business activity"
 
-    if any(k in title_lower for k in (
-        "gold", "bullion", "precious metal", "xau"
-    )):
-        return "Gold-related"
-
     return "Economic release"
 
 
-def stable_id(
-    source: str,
-    title: str,
-    starts_at: datetime,
-    country: str = ""
-) -> str:
-    value = (
-        f"{source}|{title}|{starts_at.isoformat()}|{country}"
-    ).encode()
+def normalise_rows(payload: Any) -> list[dict]:
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
 
-    return hashlib.sha256(value).hexdigest()[:32]
+    if isinstance(payload, dict):
+        for key in ("items", "symbols", "data", "results", "events"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [x for x in value if isinstance(x, dict)]
+
+    return []
 
 
 # ============================================================
-# ECONOMIC CALENDAR
+# ECONOMIC CALENDAR - ALL AVAILABLE COUNTRIES / IMPACT LEVELS
 # ============================================================
 
-async def fetch_finance_calendar() -> list[dict[str, Any]]:
-
-    if not FC_API_KEY:
-        print(
-            "[Calendar] FC_API_KEY is not configured",
-            flush=True
-        )
-        return []
-
+async def fetch_economic_calendar() -> list[dict]:
     now = datetime.now(timezone.utc)
 
     params = {
-        "from": now.date().isoformat(),
-        "to": (now + timedelta(days=6)).date().isoformat(),
-        "tz": "UTC",
-        "limit": 20,
+        "from": (now - timedelta(days=1)).isoformat(),
+        "to": (now + timedelta(days=30)).isoformat(),
+        "limit": 500,
     }
 
-    headers = {"X-API-Key": FC_API_KEY}
-
-    url = (
-        "https://www.financecalendar.com/"
-        "wp-json/fc/v1/calendar"
-    )
-
-    async with httpx.AsyncClient(timeout=25) as client:
+    async with httpx.AsyncClient(timeout=40) as client:
         response = await client.get(
-            url,
-            params=params,
-            headers=headers
+            f"{BIQUOTE_URL}/calendar",
+            params=params
         )
         response.raise_for_status()
         payload = response.json()
 
-    if isinstance(payload, dict):
-        rows = payload.get("events", [])
-    elif isinstance(payload, list):
-        rows = payload
-    else:
-        raise RuntimeError(
-            "Unexpected Finance Calendar response"
-        )
-
+    rows = normalise_rows(payload)
     events = []
 
     for row in rows:
-
-        event_date = row.get("date")
-        event_time = row.get("time_local")
-
-        if not event_date or not event_time:
+        # Only exact-time releases can receive a reliable five-minute alert.
+        time_mode = str(row.get("timeMode") or "exact").lower()
+        if time_mode != "exact":
             continue
 
-        if row.get("all_day"):
+        event_time = row.get("time")
+        title = row.get("name")
+
+        if not event_time or not title:
             continue
 
-        starts = parse_utc(
-            f"{event_date}T{event_time}"
-        )
+        try:
+            starts = parse_utc(event_time)
+        except (ValueError, TypeError):
+            continue
 
-        title = str(
-            row.get("name") or "Economic event"
-        )
+        # Do not keep events that are already too old.
+        if starts < now - timedelta(minutes=10):
+            continue
 
-        country = str(row.get("country") or "")
+        country = str(row.get("countryCode") or "")
+        currency = str(row.get("currency") or "").upper()
+        external_id = str(row.get("id") or row.get("eventId") or "")
+
+        event_id = stable_id(
+            "biquote-calendar",
+            external_id,
+            str(title),
+            starts,
+            country
+        )
 
         events.append({
-            "event_id": stable_id(
-                "finance-calendar",
-                title,
-                starts,
-                country
-            ),
-            "title": title,
+            "event_id": event_id,
+            "title": str(title),
             "country": country,
-            "currency": "",
-            "impact": str(
-                row.get("impact") or "unknown"
-            ),
-            "category": classify(title),
+            "currency": currency,
+            "impact": str(row.get("importance") or "unknown").lower(),
+            "category": str(row.get("sector") or classify(str(title))),
             "starts_at": starts,
-            "source": "Finance Calendar",
+            "source": "Biquote Economic Calendar",
             "raw": row,
         })
 
     print(
-        f"[Calendar] Retrieved {len(events)} timed events",
+        f"[Calendar] Retrieved {len(events)} exact-time releases",
         flush=True
     )
-
     return events
 
 
-async def fetch_crypto() -> list[dict[str, Any]]:
-
+async def fetch_crypto_events() -> list[dict]:
     if not CRYPTO_EVENTS_URL:
         return []
 
-    async with httpx.AsyncClient(timeout=25) as client:
+    async with httpx.AsyncClient(timeout=30) as client:
         response = await client.get(CRYPTO_EVENTS_URL)
         response.raise_for_status()
         payload = response.json()
 
-    rows = (
-        payload.get("events", [])
-        if isinstance(payload, dict)
-        else payload
-    )
-
+    rows = normalise_rows(payload)
     events = []
 
     for row in rows:
+        title = row.get("title")
+        event_time = row.get("start_utc")
 
-        if not row.get("title") or not row.get("start_utc"):
+        if not title or not event_time:
             continue
 
-        starts = parse_utc(row["start_utc"])
-        title = str(row["title"])
+        try:
+            starts = parse_utc(event_time)
+        except (ValueError, TypeError):
+            continue
+
+        if starts < datetime.now(timezone.utc) - timedelta(minutes=10):
+            continue
+
         country = str(row.get("country") or "Global")
+        currency = str(row.get("currency") or "CRYPTO").upper()
 
         events.append({
             "event_id": stable_id(
-                "crypto",
-                title,
+                "crypto-feed",
+                str(row.get("id") or ""),
+                str(title),
                 starts,
                 country
             ),
-            "title": title,
+            "title": str(title),
             "country": country,
-            "currency": str(
-                row.get("currency") or "CRYPTO"
-            ),
-            "impact": str(
-                row.get("impact") or "unknown"
-            ),
+            "currency": currency,
+            "impact": str(row.get("impact") or "unknown").lower(),
             "category": str(
                 row.get("category") or "Crypto announcement"
             ),
             "starts_at": starts,
-            "source": "Crypto feed",
+            "source": "Crypto events feed",
             "raw": row,
         })
 
     return events
 
 
-def save_events(events: list[dict[str, Any]]) -> int:
-
+def save_events(events: list[dict]) -> int:
     count = 0
 
     with db() as conn:
-
         for event in events:
-
             conn.execute("""
                 INSERT INTO events (
                     event_id, title, country, currency,
@@ -341,16 +330,18 @@ def save_events(events: list[dict[str, Any]]) -> int:
                 )
                 ON CONFLICT(event_id) DO UPDATE SET
                     title = EXCLUDED.title,
+                    country = EXCLUDED.country,
+                    currency = EXCLUDED.currency,
                     impact = EXCLUDED.impact,
                     category = EXCLUDED.category,
                     starts_at = EXCLUDED.starts_at,
+                    source = EXCLUDED.source,
                     raw = EXCLUDED.raw,
                     updated_at = now()
             """, {
                 **event,
                 "raw": Jsonb(event["raw"]),
             })
-
             count += 1
 
         conn.commit()
@@ -358,24 +349,170 @@ def save_events(events: list[dict[str, Any]]) -> int:
     return count
 
 
+async def poll_calendar_once() -> int:
+    events = await fetch_economic_calendar()
+    events.extend(await fetch_crypto_events())
+    return save_events(events)
+
+
+# ============================================================
+# DYNAMIC MARKET CATALOGUE
+# ============================================================
+
+CATALOGUE: list[dict] = []
+ACTIVE_SYMBOLS: list[str] = []
+FOREX_SYMBOLS: list[str] = []
+catalogue_lock = asyncio.Lock()
+
+
+async def refresh_catalogue() -> int:
+    global CATALOGUE, ACTIVE_SYMBOLS, FOREX_SYMBOLS
+
+    async with httpx.AsyncClient(timeout=40) as client:
+        catalogue_response = await client.get(
+            f"{BIQUOTE_URL}/symbols"
+        )
+        catalogue_response.raise_for_status()
+        catalogue_payload = catalogue_response.json()
+
+        active_response = await client.get(
+            f"{BIQUOTE_URL}/active"
+        )
+        active_response.raise_for_status()
+        active_payload = active_response.json()
+
+    all_symbols = normalise_rows(catalogue_payload)
+    active_rows = normalise_rows(active_payload)
+
+    # Some provider responses return strings rather than symbol objects.
+    if isinstance(active_payload, list):
+        active_names = {
+            str(x.get("symbol") or x.get("name") or "").upper()
+            if isinstance(x, dict) else str(x).upper()
+            for x in active_payload
+        }
+    else:
+        active_names = {
+            str(x.get("symbol") or x.get("name") or "").upper()
+            for x in active_rows
+        }
+
+    allowed_types = {
+        "forex", "crypto", "commodity", "index"
+    }
+    if INCLUDE_STOCKS:
+        allowed_types.add("stock")
+
+    clean_catalogue = []
+    for item in all_symbols:
+        symbol = str(
+            item.get("name") or item.get("symbol") or ""
+        ).upper()
+
+        asset_type = str(item.get("type") or "").lower()
+
+        if not symbol or asset_type not in allowed_types:
+            continue
+
+        clean_catalogue.append({
+            "symbol": symbol,
+            "type": asset_type,
+            "description": str(item.get("description") or ""),
+        })
+
+    # Scan symbols currently listed as active by the feed.
+    # If the active endpoint is empty, retain the catalogue but do not
+    # pretend every listed instrument has a live quote.
+    if active_names:
+        active = [
+            item["symbol"] for item in clean_catalogue
+            if item["symbol"] in active_names
+        ]
+    else:
+        active = []
+
+    forex = [
+        item["symbol"] for item in clean_catalogue
+        if item["type"] == "forex"
+    ]
+
+    async with catalogue_lock:
+        CATALOGUE = clean_catalogue
+        ACTIVE_SYMBOLS = sorted(set(active))
+        FOREX_SYMBOLS = sorted(set(forex))
+
+    print(
+        f"[Catalogue] {len(CATALOGUE)} listed instruments; "
+        f"{len(ACTIVE_SYMBOLS)} active; "
+        f"{len(FOREX_SYMBOLS)} Forex pairs",
+        flush=True
+    )
+
+    return len(ACTIVE_SYMBOLS)
+
+
+# ============================================================
+# ECONOMIC EVENT -> RELATED CURRENCY PAIRS
+# ============================================================
+
+def related_pairs(currency: str) -> list[str]:
+    currency = (currency or "").upper()
+
+    if not currency or currency in ("CRYPTO", "GLOBAL"):
+        return ["BTCUSD", "ETHUSD", "XAUUSD"]
+
+    matches = [
+        symbol for symbol in FOREX_SYMBOLS
+        if currency in symbol
+    ]
+
+    # Put major currency pairs near the top of the alert.
+    preferred = [
+        "EURUSD", "GBPUSD", "USDJPY", "USDCHF",
+        "AUDUSD", "USDCAD", "NZDUSD",
+        "EURJPY", "GBPJPY", "EURGBP",
+    ]
+
+    matches.sort(
+        key=lambda s: (
+            0 if s in preferred else 1,
+            s
+        )
+    )
+
+    if matches:
+        return matches[:12]
+
+    return ["XAUUSD", "BTCUSD", "ETHUSD"]
+
+
+def claim_alert(event_id: str) -> bool:
+    with db() as conn:
+        result = conn.execute("""
+            INSERT INTO sent_alerts(event_id, minutes_before)
+            VALUES (%s, %s)
+            ON CONFLICT DO NOTHING
+            RETURNING event_id
+        """, (event_id, ALERT_MINUTES_BEFORE)).fetchone()
+
+        conn.commit()
+        return result is not None
+
+
 # ============================================================
 # TELEGRAM
 # ============================================================
 
 async def telegram_send(message: str):
-
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        raise RuntimeError(
-            "Telegram credentials are not configured"
-        )
+        raise RuntimeError("Telegram credentials are not configured")
 
     url = (
         f"https://api.telegram.org/"
         f"bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     )
 
-    async with httpx.AsyncClient(timeout=20) as client:
-
+    async with httpx.AsyncClient(timeout=25) as client:
         response = await client.post(
             url,
             json={
@@ -384,208 +521,124 @@ async def telegram_send(message: str):
                 "disable_web_page_preview": True,
             }
         )
-
         response.raise_for_status()
 
         result = response.json()
-
         if not result.get("ok"):
-            raise RuntimeError(
-                "Telegram sendMessage failed"
-            )
+            raise RuntimeError("Telegram sendMessage failed")
 
 
 # ============================================================
-# ECONOMIC EVENT REMINDERS
+# FIVE-MINUTE ECONOMIC NEWS ALERTS
 # ============================================================
 
-def pending_alerts():
-
+def events_due_for_alert() -> list[tuple]:
     now = datetime.now(timezone.utc)
+    target = now + timedelta(minutes=ALERT_MINUTES_BEFORE)
 
     with db() as conn:
-
         rows = conn.execute("""
             SELECT
-                e.event_id, e.title, e.country, e.currency,
-                e.impact, e.category, e.starts_at, e.source
-            FROM events e
-            WHERE e.starts_at > %s
-              AND e.starts_at <= %s
-            ORDER BY e.starts_at ASC
+                event_id, title, country, currency,
+                impact, category, starts_at, source
+            FROM events
+            WHERE starts_at >= %s
+              AND starts_at <= %s
+            ORDER BY starts_at ASC
         """, (
-            now,
-            now + timedelta(
-                minutes=max(OFFSETS) + 2
-            ),
+            target - timedelta(seconds=20),
+            target + timedelta(seconds=40),
         )).fetchall()
 
     return rows
 
 
-async def check_alerts():
-
-    now = datetime.now(timezone.utc)
-
-    for row in pending_alerts():
-
+async def check_economic_alerts():
+    for row in events_due_for_alert():
         (
             event_id, title, country, currency,
             impact, category, starts_at, source
         ) = row
 
-        for offset in OFFSETS:
+        # Claim only once. If Telegram fails, release the claim to retry.
+        if not claim_alert(event_id):
+            continue
 
-            target = starts_at - timedelta(
-                minutes=offset
-            )
+        pairs = related_pairs(currency)
+        pair_text = ", ".join(pairs)
 
-            if not (
-                target <= now <
-                target + timedelta(seconds=75)
-            ):
-                continue
-
-            with db() as conn:
-
-                cursor = conn.execute("""
-                    INSERT INTO sent_alerts(
-                        event_id, minutes_before
-                    )
-                    VALUES (%s, %s)
-                    ON CONFLICT DO NOTHING
-                    RETURNING event_id
-                """, (event_id, offset))
-
-                claimed = cursor.fetchone() is not None
-                conn.commit()
-
-            if not claimed:
-                continue
-
-            release_time = starts_at.strftime(
-                "%Y-%m-%d %H:%M UTC"
-            )
-
-            message = (
-                f"🌍 {APP_NAME}\n"
-                f"⏰ {offset}-minute reminder\n"
-                f"Event: {title}\n"
-                f"Country: {country or 'Global'} | "
-                f"Currency: {currency or '—'}\n"
-                f"Impact: {impact} | Category: {category}\n"
-                f"Release: {release_time}\n"
-                f"Source: {source}\n\n"
-                "📊 TRADE DIRECTION: WAIT / NO TRADE\n"
-                "An event's impact rating alone does not "
-                "reveal price direction. Wait for the "
-                "actual result and confirmed market reaction.\n"
-                "This is a calendar reminder, not a trade recommendation."
-            )
-
-            try:
-                await telegram_send(message)
-
-            except Exception:
-
-                with db() as conn:
-                    conn.execute("""
-                        DELETE FROM sent_alerts
-                        WHERE event_id = %s
-                          AND minutes_before = %s
-                    """, (event_id, offset))
-                    conn.commit()
-
-                raise
-
-
-async def poll_once():
-
-    all_events = []
-
-    all_events.extend(
-        await fetch_finance_calendar()
-    )
-
-    all_events.extend(
-        await fetch_crypto()
-    )
-
-    return save_events(all_events)
-
-
-# ============================================================
-# MARKET INDICATORS
-# ============================================================
-
-def calculate_ema(
-    values: list[float],
-    period: int
-) -> float:
-
-    if len(values) < period:
-        raise ValueError(
-            "Not enough candles for EMA"
+        message = (
+            f"🌍 {APP_NAME}\n"
+            f"⏰ ECONOMIC NEWS - 5 MINUTES\n\n"
+            f"Event: {title}\n"
+            f"Country/Region: {country or 'Global'}\n"
+            f"Currency: {currency or 'Not specified'}\n"
+            f"Impact: {impact.upper()}\n"
+            f"Category: {category}\n"
+            f"Release time: {starts_at.strftime('%Y-%m-%d %H:%M UTC')}\n\n"
+            f"📊 RELATED PAIRS / MARKETS TO WATCH:\n"
+            f"{pair_text}\n\n"
+            f"TRADE DIRECTION: WAIT BEFORE RELEASE\n"
+            f"The pairs above are affected-market watchlists, "
+            f"not guaranteed trade entries. The event impact "
+            f"rating alone cannot tell us BUY or SELL. Check "
+            f"the actual result and price reaction after release.\n\n"
+            f"Source: {source}"
         )
 
-    alpha = 2 / (period + 1)
+        try:
+            await telegram_send(message)
+            print(
+                f"[Alert] Sent 5-minute alert: {title}",
+                flush=True
+            )
+        except Exception:
+            with db() as conn:
+                conn.execute("""
+                    DELETE FROM sent_alerts
+                    WHERE event_id = %s
+                      AND minutes_before = %s
+                """, (event_id, ALERT_MINUTES_BEFORE))
+                conn.commit()
+            raise
 
+
+# ============================================================
+# TECHNICAL INDICATORS
+# ============================================================
+
+def calculate_ema(values: list[float], period: int) -> float:
+    if len(values) < period:
+        raise ValueError("Not enough candles for EMA")
+
+    alpha = 2 / (period + 1)
     result = sum(values[:period]) / period
 
     for value in values[period:]:
-        result = (
-            value * alpha +
-            result * (1 - alpha)
-        )
+        result = value * alpha + result * (1 - alpha)
 
     return result
 
 
-def calculate_rsi(
-    values: list[float],
-    period: int = 14
-) -> float:
-
+def calculate_rsi(values: list[float], period: int = 14) -> float:
     if len(values) <= period:
-        raise ValueError(
-            "Not enough candles for RSI"
-        )
+        raise ValueError("Not enough candles for RSI")
 
     changes = [
         after - before
-        for before, after in zip(
-            values[:-1],
-            values[1:]
-        )
+        for before, after in zip(values[:-1], values[1:])
     ]
 
-    gains = [
-        max(change, 0.0)
-        for change in changes
-    ]
+    gains = [max(x, 0.0) for x in changes]
+    losses = [max(-x, 0.0) for x in changes]
 
-    losses = [
-        max(-change, 0.0)
-        for change in changes
-    ]
+    average_gain = sum(gains[:period]) / period
+    average_loss = sum(losses[:period]) / period
 
-    average_gain = sum(
-        gains[:period]
-    ) / period
-
-    average_loss = sum(
-        losses[:period]
-    ) / period
-
-    for gain, loss in zip(
-        gains[period:],
-        losses[period:]
-    ):
-
+    for gain, loss in zip(gains[period:], losses[period:]):
         average_gain = (
             average_gain * (period - 1) + gain
         ) / period
-
         average_loss = (
             average_loss * (period - 1) + loss
         ) / period
@@ -593,70 +646,71 @@ def calculate_rsi(
     if average_loss == 0:
         return 100.0
 
-    relative_strength = (
-        average_gain / average_loss
-    )
-
-    return 100 - (
-        100 / (1 + relative_strength)
-    )
+    rs = average_gain / average_loss
+    return 100 - (100 / (1 + rs))
 
 
 # ============================================================
-# UPCOMING HIGH-IMPACT EVENT CHECK
+# MARKET EVENT FILTER
 # ============================================================
 
-def upcoming_high_impact_event():
-
+def upcoming_related_event(symbol: str):
     now = datetime.now(timezone.utc)
 
-    with db() as conn:
+    # Extract the currencies represented by a Forex pair.
+    # For other instruments, use their quote/base ticker components.
+    symbol = symbol.upper()
 
-        row = conn.execute("""
-            SELECT title, country, starts_at
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT title, currency, starts_at
             FROM events
-            WHERE lower(impact) = 'high'
-              AND starts_at >= %s
+            WHERE starts_at >= %s
               AND starts_at <= %s
+              AND lower(impact) = 'high'
             ORDER BY starts_at ASC
-            LIMIT 1
+            LIMIT 50
         """, (
             now,
             now + timedelta(minutes=30)
-        )).fetchone()
+        )).fetchall()
 
-    return row
+    for title, currency, starts_at in rows:
+        currency = (currency or "").upper()
+        if currency and currency in symbol:
+            return title, currency, starts_at
+
+    return None
 
 
 # ============================================================
-# PREVENT REPEATED SIGNALS
+# DUPLICATE-PROTECTED SIGNAL STATE
 # ============================================================
 
 def claim_market_signal(
     symbol: str,
+    timeframe: str,
     signal: str
 ) -> bool:
-
     with db() as conn:
-
         previous = conn.execute("""
             SELECT signal
-            FROM market_signal_state
-            WHERE symbol = %s
-        """, (symbol,)).fetchone()
+            FROM market_signal_state_v2
+            WHERE symbol = %s AND timeframe = %s
+        """, (symbol, timeframe)).fetchone()
 
         if previous and previous[0] == signal:
             return False
 
         conn.execute("""
-            INSERT INTO market_signal_state(
-                symbol, signal, updated_at
+            INSERT INTO market_signal_state_v2(
+                symbol, timeframe, signal, updated_at
             )
-            VALUES (%s, %s, now())
-            ON CONFLICT(symbol) DO UPDATE SET
+            VALUES (%s, %s, %s, now())
+            ON CONFLICT(symbol, timeframe) DO UPDATE SET
                 signal = EXCLUDED.signal,
                 updated_at = now()
-        """, (symbol, signal))
+        """, (symbol, timeframe, signal))
 
         conn.commit()
 
@@ -664,36 +718,40 @@ def claim_market_signal(
 
 
 # ============================================================
-# FETCH LIVE BIQUOTE MARKET DATA
+# LIVE MARKET DATA
 # ============================================================
+
+def timeframe_minutes(timeframe: str) -> int:
+    return {
+        "1m": 1,
+        "5m": 5,
+        "15m": 15,
+        "30m": 30,
+        "1h": 60,
+        "4h": 240,
+        "1d": 1440,
+    }[timeframe]
+
 
 async def fetch_market_data(
     client: httpx.AsyncClient,
-    symbol: str
-) -> dict[str, Any]:
-
+    symbol: str,
+    timeframe: str
+) -> dict:
     candle_response = await client.get(
         f"{BIQUOTE_URL}/{symbol}/ohlc",
-        params={
-            "interval": MARKET_TIMEFRAME,
-            "limit": 120,
-        }
+        params={"interval": timeframe, "limit": 120}
     )
-
     candle_response.raise_for_status()
 
     payload = candle_response.json()
-
     bars = payload.get("bars", [])
 
     closed_bars = [
         bar for bar in bars
         if not bar.get("isOpen", False)
     ]
-
-    closed_bars.sort(
-        key=lambda bar: bar["openTime"]
-    )
+    closed_bars.sort(key=lambda x: x["openTime"])
 
     closes = [
         float(bar["close"])
@@ -702,82 +760,63 @@ async def fetch_market_data(
     ]
 
     if len(closes) < 60:
-        raise ValueError(
-            "Not enough closed candles"
-        )
+        raise ValueError("Not enough closed candles")
 
-    last_bar_time = parse_utc(
-        closed_bars[-1]["openTime"]
-    )
-
-    candle_age = (
-        datetime.now(timezone.utc) -
-        last_bar_time
+    last_bar_time = parse_utc(closed_bars[-1]["openTime"])
+    age_minutes = (
+        datetime.now(timezone.utc) - last_bar_time
     ).total_seconds() / 60
 
-    if candle_age > 35:
+    # A bar may be older than one timeframe during quiet markets.
+    # Skip clearly stale data rather than inventing a price.
+    maximum_age = max(10, timeframe_minutes(timeframe) * 3)
+    if age_minutes > maximum_age:
         raise ValueError(
-            f"Latest candle is stale ({candle_age:.0f} minutes)"
+            f"Stale {timeframe} candle ({age_minutes:.1f} minutes)"
         )
 
     quote_response = await client.get(
         f"{BIQUOTE_URL}/{symbol}",
         params={"allowStale": "false"}
     )
-
     quote_response.raise_for_status()
 
     quote = quote_response.json()
-
     price = float(quote.get("mid") or 0)
 
     if price <= 0:
-        raise ValueError(
-            "No valid live market price received"
-        )
-
-    fast_ema = calculate_ema(closes, 20)
-    slow_ema = calculate_ema(closes, 50)
-    rsi = calculate_rsi(closes, 14)
+        raise ValueError("No valid live price")
 
     return {
         "symbol": symbol,
+        "timeframe": timeframe,
         "price": price,
-        "fast_ema": fast_ema,
-        "slow_ema": slow_ema,
-        "rsi": rsi,
+        "fast_ema": calculate_ema(closes, 20),
+        "slow_ema": calculate_ema(closes, 50),
+        "rsi": calculate_rsi(closes, 14),
         "bar_time": last_bar_time,
-        "quote": quote,
     }
 
 
 # ============================================================
-# GENERATE BUY / SELL / WAIT SIGNAL
+# BUY / SELL / WAIT ASSESSMENT
 # ============================================================
 
-def generate_market_signal(data):
-
-    event = upcoming_high_impact_event()
+def generate_market_signal(data: dict) -> tuple[str, str]:
+    event = upcoming_related_event(data["symbol"])
 
     if event:
-
-        title, country, event_time = event
-
+        title, currency, starts_at = event
         return (
             "WAIT / NO TRADE",
-            (
-                f"High-impact event approaching: {title} "
-                f"({country or 'Global'}) at "
-                f"{event_time.strftime('%Y-%m-%d %H:%M UTC')}. "
-                "Wait for the release and confirmed market reaction."
-            )
+            f"High-impact {currency} event approaching: {title}. "
+            f"Scheduled at {starts_at.strftime('%H:%M UTC')}."
         )
 
     if (
         data["fast_ema"] > data["slow_ema"]
         and data["rsi"] >= 55
     ):
-
         return (
             "BUY SETUP",
             "EMA20 is above EMA50 and RSI confirms bullish momentum."
@@ -787,7 +826,6 @@ def generate_market_signal(data):
         data["fast_ema"] < data["slow_ema"]
         and data["rsi"] <= 45
     ):
-
         return (
             "SELL SETUP",
             "EMA20 is below EMA50 and RSI confirms bearish momentum."
@@ -800,126 +838,122 @@ def generate_market_signal(data):
 
 
 # ============================================================
-# SEND AUTOMATIC MARKET SIGNALS TO TELEGRAM
+# SCAN ALL ACTIVE INSTRUMENTS ON ALL TIMEFRAMES
 # ============================================================
 
-async def poll_market_once():
+async def scan_one(
+    client: httpx.AsyncClient,
+    semaphore: asyncio.Semaphore,
+    symbol: str,
+    timeframe: str
+) -> dict:
+    async with semaphore:
+        try:
+            data = await fetch_market_data(
+                client, symbol, timeframe
+            )
 
-    results = []
+            signal, reason = generate_market_signal(data)
 
-    async with httpx.AsyncClient(timeout=25) as client:
+            changed = claim_market_signal(
+                symbol, timeframe, signal
+            )
 
-        for symbol in MARKET_SYMBOLS:
-
-            try:
-
-                data = await fetch_market_data(
-                    client,
-                    symbol
+            if changed:
+                emoji = (
+                    "🟢" if signal == "BUY SETUP"
+                    else "🔴" if signal == "SELL SETUP"
+                    else "🟡"
                 )
-
-                signal, reason = generate_market_signal(
-                    data
-                )
-
-                changed = claim_market_signal(
-                    symbol,
-                    signal
-                )
-
-                results.append({
-                    "symbol": symbol,
-                    "signal": signal,
-                    "price": data["price"],
-                })
-
-                if not changed:
-                    continue
-
-                if signal == "BUY SETUP":
-                    emoji = "🟢"
-                elif signal == "SELL SETUP":
-                    emoji = "🔴"
-                else:
-                    emoji = "🟡"
 
                 message = (
                     f"🌍 {APP_NAME}\n"
                     f"{emoji} {signal}\n\n"
                     f"Market: {symbol}\n"
                     f"Price: {data['price']}\n"
-                    f"Timeframe: {MARKET_TIMEFRAME}\n"
-                    f"EMA20: {data['fast_ema']:.5f}\n"
-                    f"EMA50: {data['slow_ema']:.5f}\n"
+                    f"Timeframe: {timeframe}\n"
+                    f"EMA20: {data['fast_ema']:.6f}\n"
+                    f"EMA50: {data['slow_ema']:.6f}\n"
                     f"RSI(14): {data['rsi']:.1f}\n\n"
                     f"Reason: {reason}\n"
-                    f"Last closed candle: "
+                    f"Last candle: "
                     f"{data['bar_time'].strftime('%Y-%m-%d %H:%M UTC')}\n"
-                    "Source: Biquote public market feed\n\n"
-                    "⚠️ Rule-based setup, not a guaranteed prediction. "
-                    "Confirm the price reaction, spread and risk "
-                    "before trading."
+                    f"Source: Biquote public market feed\n\n"
+                    "⚠️ Technical rule-based setup, not a guaranteed "
+                    "prediction. Confirm price action, spread and risk."
                 )
-
                 await telegram_send(message)
 
-            except Exception as exc:
+            return {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "signal": signal,
+                "price": data["price"],
+            }
 
-                print(
-                    f"[Market] {symbol} skipped: {exc}",
-                    flush=True
-                )
+        except Exception as exc:
+            return {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "status": "skipped",
+                "reason": str(exc),
+            }
 
-                results.append({
-                    "symbol": symbol,
-                    "status": "unavailable",
-                    "reason": str(exc),
-                })
+
+async def poll_market_once() -> list[dict]:
+    if not ACTIVE_SYMBOLS:
+        await refresh_catalogue()
+
+    symbols = list(ACTIVE_SYMBOLS)
+
+    if not symbols:
+        print("[Market] No active instruments returned", flush=True)
+        return []
+
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
+
+    async with httpx.AsyncClient(timeout=35) as client:
+        tasks = [
+            scan_one(client, semaphore, symbol, timeframe)
+            for symbol in symbols
+            for timeframe in TIMEFRAMES
+        ]
+        results = await asyncio.gather(*tasks)
+
+    successful = sum(1 for x in results if "signal" in x)
+
+    print(
+        f"[Market] Scanned {len(symbols)} instruments across "
+        f"{len(TIMEFRAMES)} timeframes; "
+        f"{successful} successful checks",
+        flush=True
+    )
 
     return results
 
 
 # ============================================================
-# MANUAL MARKET SIGNAL ENDPOINT
+# MANUAL SIGNAL ENDPOINT
 # ============================================================
 
 class MarketSignal(BaseModel):
-
-    symbol: str = Field(
-        min_length=2,
-        max_length=30
-    )
-
-    market: str = Field(
-        default="Unknown",
-        max_length=30
-    )
-
+    symbol: str = Field(min_length=2, max_length=30)
+    market: str = Field(default="Unknown", max_length=30)
     price: float = Field(gt=0)
     fast_ema: float = Field(gt=0)
     slow_ema: float = Field(gt=0)
-
-    rsi: float = Field(
-        ge=0,
-        le=100
-    )
-
-    timeframe: str = Field(
-        default="Unknown",
-        max_length=20
-    )
-
+    rsi: float = Field(ge=0, le=100)
+    timeframe: str = Field(default="Unknown", max_length=20)
     data_source: str = Field(
         default="External market feed",
         max_length=80
     )
 
 
-async def send_market_signal(
+async def send_manual_signal(
     data: MarketSignal,
-    x_signal_key: str | None = Header(default=None),
+    x_signal_key: str | None
 ):
-
     if not SIGNAL_API_KEY:
         raise HTTPException(
             status_code=503,
@@ -929,8 +963,7 @@ async def send_market_signal(
     if (
         not x_signal_key
         or not secrets.compare_digest(
-            x_signal_key,
-            SIGNAL_API_KEY
+            x_signal_key, SIGNAL_API_KEY
         )
     ):
         raise HTTPException(
@@ -938,73 +971,32 @@ async def send_market_signal(
             detail="Invalid signal API key"
         )
 
-    event = upcoming_high_impact_event()
+    event = upcoming_related_event(data.symbol)
 
     if event:
-
         direction = "WAIT / NO TRADE"
-        reason = (
-            f"High-impact event approaching: {event[0]}. "
-            "Wait for the release and market reaction."
-        )
-        emoji = "🟡"
-
-    elif (
-        data.fast_ema > data.slow_ema
-        and data.rsi >= 55
-    ):
-
+        reason = f"Upcoming high-impact event: {event[0]}"
+    elif data.fast_ema > data.slow_ema and data.rsi >= 55:
         direction = "BUY SETUP"
-        reason = (
-            "Fast EMA is above slow EMA and RSI "
-            "confirms bullish momentum."
-        )
-        emoji = "🟢"
-
-    elif (
-        data.fast_ema < data.slow_ema
-        and data.rsi <= 45
-    ):
-
+        reason = "Bullish EMA and RSI confirmation."
+    elif data.fast_ema < data.slow_ema and data.rsi <= 45:
         direction = "SELL SETUP"
-        reason = (
-            "Fast EMA is below slow EMA and RSI "
-            "confirms bearish momentum."
-        )
-        emoji = "🔴"
-
+        reason = "Bearish EMA and RSI confirmation."
     else:
-
         direction = "WAIT / NO TRADE"
-        reason = (
-            "Trend and momentum do not agree strongly enough."
-        )
-        emoji = "🟡"
+        reason = "Trend and momentum are not aligned."
 
-    message = (
+    await telegram_send(
         f"🌍 {APP_NAME}\n"
-        f"{emoji} {direction}\n\n"
+        f"{direction}\n"
         f"Market: {data.market}\n"
         f"Symbol: {data.symbol.upper()}\n"
         f"Price: {data.price}\n"
         f"Timeframe: {data.timeframe}\n"
-        f"RSI: {data.rsi}\n"
-        f"Fast EMA: {data.fast_ema}\n"
-        f"Slow EMA: {data.slow_ema}\n\n"
         f"Reason: {reason}\n"
-        f"Data source: {data.data_source}\n\n"
-        "⚠️ Rule-based market setup, not a guaranteed prediction. "
-        "Use stop-loss and manage risk."
+        f"Source: {data.data_source}\n\n"
+        "Rule-based setup, not a guaranteed prediction."
     )
-
-    try:
-        await telegram_send(message)
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=str(exc)
-        )
 
     return {
         "sent": True,
@@ -1015,100 +1007,54 @@ async def send_market_signal(
 
 
 # ============================================================
-# FASTAPI APPLICATION AND ROUTES
+# SCHEDULER
 # ============================================================
 
-async def admin_market_poll():
-
-    try:
-        results = await poll_market_once()
-
-        return {
-            "checked": len(results),
-            "results": results,
-        }
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=str(exc)
-        )
-
-
-async def admin_calendar_poll():
-
-    try:
-        count = await poll_once()
-
-        return {
-            "saved_or_updated": count
-        }
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=str(exc)
-        )
-
-
 async def worker():
-
-    last_calendar_poll = 0.0
-    last_market_poll = 0.0
+    last_calendar = 0.0
+    last_market = 0.0
+    last_catalogue = 0.0
 
     loop = asyncio.get_running_loop()
 
     while True:
-
         try:
+            now = loop.time()
 
-            current = loop.time()
+            if now - last_catalogue >= CATALOGUE_REFRESH_SECONDS:
+                await refresh_catalogue()
+                last_catalogue = loop.time()
 
-            if (
-                current - last_calendar_poll
-                >= POLL_INTERVAL
-            ):
-
-                count = await poll_once()
-
+            if now - last_calendar >= CALENDAR_POLL_SECONDS:
+                count = await poll_calendar_once()
                 print(
                     f"[Calendar] Saved or updated {count} events",
                     flush=True
                 )
+                last_calendar = loop.time()
 
-                last_calendar_poll = loop.time()
+            await check_economic_alerts()
 
-            await check_alerts()
-
-            if (
-                current - last_market_poll
-                >= MARKET_POLL_INTERVAL
-            ):
-
-                results = await poll_market_once()
-
-                print(
-                    f"[Market] Checked {len(results)} symbols",
-                    flush=True
-                )
-
-                last_market_poll = loop.time()
+            if now - last_market >= MARKET_POLL_SECONDS:
+                await poll_market_once()
+                last_market = loop.time()
 
         except Exception as exc:
-
             print(
                 f"[Global News signal] Worker error: {exc}",
                 flush=True
             )
 
-        await asyncio.sleep(CHECK_INTERVAL)
+        await asyncio.sleep(ALERT_CHECK_SECONDS)
 
+
+# ============================================================
+# FASTAPI APPLICATION
+# ============================================================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-
     init_db()
-
     task = None
 
     if SCHEDULER_ENABLED:
@@ -1118,46 +1064,39 @@ async def lifespan(app: FastAPI):
 
     if task:
         task.cancel()
-
         try:
             await task
-
         except asyncio.CancelledError:
             pass
 
 
 app = FastAPI(
     title=APP_NAME,
-    version="0.4.0",
+    version="1.0.0",
     lifespan=lifespan
 )
 
 
 @app.get("/health")
 def health():
-
     return {
         "status": "ok",
         "name": APP_NAME,
         "scheduler_enabled": SCHEDULER_ENABLED,
-        "market_symbols": MARKET_SYMBOLS,
-        "market_timeframe": MARKET_TIMEFRAME,
+        "timeframes": TIMEFRAMES,
+        "active_instruments": len(ACTIVE_SYMBOLS),
+        "catalogue_instruments": len(CATALOGUE),
+        "alert_minutes_before": ALERT_MINUTES_BEFORE,
+        "calendar_provider": "Biquote",
     }
 
 
 @app.get("/events")
 def events(
-    hours: int = Query(
-        default=168,
-        ge=1,
-        le=720
-    )
+    hours: int = Query(default=720, ge=1, le=2160)
 ):
-
     try:
-
         with db() as conn:
-
             rows = conn.execute("""
                 SELECT
                     event_id, title, country, currency,
@@ -1170,34 +1109,64 @@ def events(
 
         return [
             {
-                "event_id": row[0],
-                "title": row[1],
-                "country": row[2],
-                "currency": row[3],
-                "impact": row[4],
-                "category": row[5],
-                "starts_at": row[6].isoformat(),
-                "source": row[7],
+                "event_id": r[0],
+                "title": r[1],
+                "country": r[2],
+                "currency": r[3],
+                "impact": r[4],
+                "category": r[5],
+                "starts_at": r[6].isoformat(),
+                "source": r[7],
             }
-            for row in rows
+            for r in rows
         ]
-
     except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
 
-        raise HTTPException(
-            status_code=503,
-            detail=str(exc)
-        )
+
+@app.get("/markets")
+def markets():
+    return {
+        "active_instruments": ACTIVE_SYMBOLS,
+        "forex_pairs": FOREX_SYMBOLS,
+        "timeframes": TIMEFRAMES,
+    }
 
 
 @app.post("/admin/poll")
 async def admin_poll():
-    return await admin_calendar_poll()
+    try:
+        count = await poll_calendar_once()
+        return {"saved_or_updated": count}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.post("/admin/catalogue-refresh")
+async def admin_catalogue_refresh():
+    try:
+        count = await refresh_catalogue()
+        return {
+            "active_instruments": count,
+            "forex_pairs": len(FOREX_SYMBOLS),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
 @app.post("/admin/market-poll")
-async def market_poll():
-    return await admin_market_poll()
+async def admin_market_poll():
+    try:
+        results = await poll_market_once()
+        return {
+            "checked": len(results),
+            "successful": sum(
+                1 for x in results if "signal" in x
+            ),
+            "results": results,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
 @app.post("/admin/market-signal")
@@ -1205,7 +1174,9 @@ async def market_signal(
     data: MarketSignal,
     x_signal_key: str | None = Header(default=None),
 ):
-    return await send_market_signal(
-        data,
-        x_signal_key
-    )
+    try:
+        return await send_manual_signal(data, x_signal_key)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
